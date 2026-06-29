@@ -1,0 +1,19 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "football-pipeline"
+version = "0.1.0"
+description = "Production-shaped football match-data pipeline (StatsBomb -> S3/MinIO -> Spark -> Postgres -> xG/metrics), orchestrated by Airflow."
+requires-python = ">=3.9"
+
+[tool.setuptools]
+packages = ["common", "config", "ingestion", "transform", "curate", "quality"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra -q"
+markers = [
+    "e2e: end-to-end test that runs a real match through the whole pipeline (slow)",
+]
