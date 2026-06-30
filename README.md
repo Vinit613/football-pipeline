@@ -20,10 +20,7 @@ thing separating local from cloud is environment variables — see
 > with AWS-equivalent components, and the AWS mapping is documented as the
 > intended (one-config-swap) deployment.
 
-![Pass network example — Spain](docs/pass_network_example.png)
 
-*(Spain's pass network for one match, produced by the example notebook straight
-from the curated tables.)*
 
 ## Architecture
 
