@@ -124,7 +124,7 @@ CREATE TABLE IF NOT EXISTS curated.shots_xg (
     minute        INTEGER,
     x             DOUBLE PRECISION,
     y             DOUBLE PRECISION,
-    distance      DOUBLE PRECISION,   -- metres to goal centre
+    distance      DOUBLE PRECISION,   -- pitch units (StatsBomb yards) to goal centre
     angle         DOUBLE PRECISION,   -- radians subtended by the goal mouth
     is_header     BOOLEAN,
     body_part     TEXT,

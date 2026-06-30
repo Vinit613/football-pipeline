@@ -77,33 +77,23 @@ def read_events(spark: SparkSession, competition_id: int, season_id: int,
     return df
 
 
-def clean_events(df: DataFrame, log) -> Tuple[DataFrame, Dict[str, int]]:
+def clean_and_flatten(df: DataFrame, log) -> Tuple[DataFrame, Dict[str, int]]:
+    """Drop unusable events and flatten to an all-scalar DataFrame.
+
+    Flattening *before* caching is the key to running the full competition in a
+    small Spark heap: we extract every scalar we need (including the few nested
+    shot/pass sub-fields) in one pass and drop the heavy nested structs and the
+    ``related_events`` arrays, so the cached frame is small.
+    """
     total = df.count()
-    # Drop events that cannot be keyed or classified.
     keyed = df.filter(F.col("id").isNotNull() & F.col("type.name").isNotNull())
     dropped = total - keyed.count()
-
-    # Count flags that are only present when true, before coercion (for logging).
     null_under_pressure = keyed.filter(F.col("under_pressure").isNull()).count()
     null_out = keyed.filter(F.col("out").isNull()).count()
 
-    cleaned = (
-        _location_cols(keyed)
-        .withColumn("under_pressure", F.coalesce(F.col("under_pressure"), F.lit(False)))
-        .withColumn("out", F.coalesce(F.col("out"), F.lit(False)))
-    )
-    stats = {
-        "events_in": total,
-        "events_dropped_no_id_or_type": dropped,
-        "coerced_under_pressure_null_to_false": null_under_pressure,
-        "coerced_out_null_to_false": null_out,
-    }
-    log_event(log, "cleaned events", **stats)
-    return cleaned, stats
-
-
-def build_events_table(cleaned: DataFrame) -> DataFrame:
-    return cleaned.select(
+    keyed = _location_cols(keyed)
+    s_end, p_end = F.col("shot.end_location"), F.col("pass.end_location")
+    flat = keyed.select(
         F.col("id").alias("event_id"),
         "match_id",
         F.col("index").cast("int").alias("event_index"),
@@ -113,65 +103,97 @@ def build_events_table(cleaned: DataFrame) -> DataFrame:
         F.col("possession_team.id").alias("possession_team_id"),
         F.col("play_pattern.name").alias("play_pattern"),
         F.col("team.id").alias("team_id"),
+        F.col("team.name").alias("team_name"),
         F.col("player.id").alias("player_id"),
         F.col("position.name").alias("position"),
+        "location_x", "location_y", "duration",
+        F.coalesce(F.col("under_pressure"), F.lit(False)).alias("under_pressure"),
+        F.coalesce(F.col("out"), F.lit(False)).alias("out"),
+        # shot sub-fields
+        F.col("shot.statsbomb_xg").alias("shot_xg"),
+        F.when(F.size(s_end) >= 1, s_end.getItem(0)).alias("shot_end_x"),
+        F.when(F.size(s_end) >= 2, s_end.getItem(1)).alias("shot_end_y"),
+        F.when(F.size(s_end) >= 3, s_end.getItem(2)).alias("shot_end_z"),
+        F.col("shot.body_part.name").alias("shot_body_part"),
+        F.col("shot.technique.name").alias("shot_technique"),
+        F.col("shot.type.name").alias("shot_type"),
+        F.col("shot.outcome.name").alias("shot_outcome"),
+        F.coalesce(F.col("shot.first_time"), F.lit(False)).alias("shot_first_time"),
+        F.coalesce(F.col("shot.follows_dribble"), F.lit(False)).alias("shot_follows_dribble"),
+        F.col("shot.key_pass_id").isNotNull().alias("shot_follows_key_pass"),
+        # pass sub-fields
+        F.col("pass.recipient.id").alias("pass_recipient_id"),
+        F.when(F.size(p_end) >= 1, p_end.getItem(0)).alias("pass_end_x"),
+        F.when(F.size(p_end) >= 2, p_end.getItem(1)).alias("pass_end_y"),
+        F.col("pass.length").alias("pass_length"),
+        F.col("pass.angle").alias("pass_angle"),
+        F.col("pass.height.name").alias("pass_height"),
+        F.col("pass.body_part.name").alias("pass_body_part"),
+        F.col("pass.type.name").alias("pass_type"),
+        F.col("pass.outcome.name").alias("pass_outcome"),
+    ).dropDuplicates(["event_id"])
+
+    stats = {
+        "events_in": total,
+        "events_dropped_no_id_or_type": dropped,
+        "coerced_under_pressure_null_to_false": null_under_pressure,
+        "coerced_out_null_to_false": null_out,
+    }
+    log_event(log, "cleaned + flattened events", **stats)
+    return flat, stats
+
+
+def build_events_table(flat: DataFrame) -> DataFrame:
+    return flat.select(
+        "event_id", "match_id", "event_index", "period", "timestamp",
+        "minute", "second", "type", "possession", "possession_team_id",
+        "play_pattern", "team_id", "player_id", "position",
         "location_x", "location_y", "duration", "under_pressure", "out",
-    ).dropDuplicates(["event_id"])
+    )
 
 
-def build_shots_table(cleaned: DataFrame) -> DataFrame:
-    shots = cleaned.filter(F.col("type.name") == "Shot").withColumnRenamed("shot", "s")
-    end = F.col("s.end_location")
-    return shots.select(
-        F.col("id").alias("event_id"),
-        "match_id",
-        F.col("team.id").alias("team_id"),
-        F.col("player.id").alias("player_id"),
+def build_shots_table(flat: DataFrame) -> DataFrame:
+    return flat.filter(F.col("type") == "Shot").select(
+        "event_id", "match_id", "team_id", "player_id", "period", "minute", "second",
+        F.col("location_x").alias("x"),
+        F.col("location_y").alias("y"),
+        F.col("shot_end_x").alias("end_x"),
+        F.col("shot_end_y").alias("end_y"),
+        F.col("shot_end_z").alias("end_z"),
+        F.col("shot_xg").alias("statsbomb_xg"),
+        F.col("shot_body_part").alias("body_part"),
+        F.col("shot_technique").alias("technique"),
+        F.col("shot_type").alias("shot_type"),
+        F.col("shot_outcome").alias("outcome"),
+        (F.col("shot_outcome") == "Goal").alias("is_goal"),
+        F.col("shot_first_time").alias("first_time"),
+        "under_pressure",
+        F.col("shot_follows_dribble").alias("follows_dribble"),
+        F.col("shot_follows_key_pass").alias("follows_key_pass"),
+        (F.col("shot_type") == "Open Play").alias("open_play"),
+        F.col("play_pattern").alias("play_pattern"),
+    )
+
+
+def build_passes_table(flat: DataFrame) -> DataFrame:
+    return flat.filter(F.col("type") == "Pass").select(
+        "event_id", "match_id", "team_id", "player_id",
+        F.col("pass_recipient_id").alias("recipient_id"),
         "period", "minute", "second",
         F.col("location_x").alias("x"),
         F.col("location_y").alias("y"),
-        F.when(F.size(end) >= 1, end.getItem(0)).alias("end_x"),
-        F.when(F.size(end) >= 2, end.getItem(1)).alias("end_y"),
-        F.when(F.size(end) >= 3, end.getItem(2)).alias("end_z"),
-        F.col("s.statsbomb_xg").alias("statsbomb_xg"),
-        F.col("s.body_part.name").alias("body_part"),
-        F.col("s.technique.name").alias("technique"),
-        F.col("s.type.name").alias("shot_type"),
-        F.col("s.outcome.name").alias("outcome"),
-        (F.col("s.outcome.name") == "Goal").alias("is_goal"),
-        F.coalesce(F.col("s.first_time"), F.lit(False)).alias("first_time"),
-        F.col("under_pressure"),
-        F.coalesce(F.col("s.follows_dribble"), F.lit(False)).alias("follows_dribble"),
-        F.col("s.key_pass_id").isNotNull().alias("follows_key_pass"),
-        (F.col("s.type.name") == "Open Play").alias("open_play"),
-        F.col("play_pattern.name").alias("play_pattern"),
-    ).dropDuplicates(["event_id"])
-
-
-def build_passes_table(cleaned: DataFrame) -> DataFrame:
-    passes = cleaned.filter(F.col("type.name") == "Pass").withColumnRenamed("pass", "p")
-    end = F.col("p.end_location")
-    return passes.select(
-        F.col("id").alias("event_id"),
-        "match_id",
-        F.col("team.id").alias("team_id"),
-        F.col("player.id").alias("player_id"),
-        F.col("p.recipient.id").alias("recipient_id"),
-        "period", "minute", "second",
-        F.col("location_x").alias("x"),
-        F.col("location_y").alias("y"),
-        F.when(F.size(end) >= 1, end.getItem(0)).alias("end_x"),
-        F.when(F.size(end) >= 2, end.getItem(1)).alias("end_y"),
-        F.col("p.length").alias("length"),
-        F.col("p.angle").alias("angle"),
-        F.col("p.height.name").alias("height"),
-        F.col("p.body_part.name").alias("body_part"),
-        F.col("p.type.name").alias("pass_type"),
-        F.coalesce(F.col("p.outcome.name"), F.lit("Complete")).alias("outcome"),
+        F.col("pass_end_x").alias("end_x"),
+        F.col("pass_end_y").alias("end_y"),
+        F.col("pass_length").alias("length"),
+        F.col("pass_angle").alias("angle"),
+        F.col("pass_height").alias("height"),
+        F.col("pass_body_part").alias("body_part"),
+        F.col("pass_type").alias("pass_type"),
+        F.coalesce(F.col("pass_outcome"), F.lit("Complete")).alias("outcome"),
         # In StatsBomb a pass with no outcome key is a completed pass.
-        F.col("p.outcome.name").isNull().alias("is_completed"),
-        F.col("under_pressure"),
-    ).dropDuplicates(["event_id"])
+        F.col("pass_outcome").isNull().alias("is_completed"),
+        "under_pressure",
+    )
 
 
 def build_matches_table(spark: SparkSession, competition_id: int, season_id: int) -> DataFrame:
@@ -254,22 +276,19 @@ def run(full: bool = False, run_id: str | None = None) -> dict:
                       season_id=season_id, n_matches=len(match_ids))
 
             events_raw = read_events(spark, competition_id, season_id, match_ids)
-            cleaned, stats = clean_events(events_raw, log)
-            cleaned = cleaned.cache()
+            flat, stats = clean_and_flatten(events_raw, log)
+            flat = flat.cache()
 
-            events_t = build_events_table(cleaned)
-            shots_t = build_shots_table(cleaned)
-            passes_t = build_passes_table(cleaned)
+            events_t = build_events_table(flat)
+            shots_t = build_shots_table(flat)
+            passes_t = build_passes_table(flat)
             matches_t = build_matches_table(spark, competition_id, season_id) \
                 .filter(F.col("match_id").isin(match_ids))
             players_t = build_players_table(spark, competition_id, season_id, match_ids)
 
             teams_t = (
-                events_t.select("team_id").join(cleaned.select(
-                    F.col("team.id").alias("team_id"), F.col("team.name").alias("team_name")),
-                    on="team_id", how="left")
-                .select("team_id", "team_name").dropna(subset=["team_id"])
-                .dropDuplicates(["team_id"])
+                flat.select("team_id", "team_name")
+                .dropna(subset=["team_id"]).dropDuplicates(["team_id"])
             )
 
             n_events = events_t.count()
@@ -296,7 +315,7 @@ def run(full: bool = False, run_id: str | None = None) -> dict:
                 warehouse.record_transform(int(row["match_id"]), competition_id,
                                            season_id, run_id, int(row["count"]))
 
-            cleaned.unpersist()
+            flat.unpersist()
             summary["matches"] += len(match_ids)
             summary["events"] += n_events
             summary["shots"] += n_shots

@@ -33,8 +33,13 @@ def get_spark(app_name: str = "football-transform") -> SparkSession:
     cfg = settings.S3
     builder = (
         SparkSession.builder.appName(app_name)
+        # Local mode: one JVM is both driver and executor, so this heap must
+        # hold the whole working set. Cap cores + shuffle partitions to keep
+        # concurrent whole-file JSON parsing within the heap.
+        .master(f"local[{settings.SPARK.cores}]")
         .config("spark.driver.memory", settings.SPARK.driver_memory)
         .config("spark.driver.extraJavaOptions", _JAVA17_OPTS)
+        .config("spark.sql.shuffle.partitions", str(settings.SPARK.shuffle_partitions))
         .config("spark.sql.session.timeZone", "UTC")
         # ---- S3A connector (-> MinIO locally, S3 on AWS) ----
         .config("spark.hadoop.fs.s3a.impl", "org.apache.hadoop.fs.s3a.S3AFileSystem")

@@ -78,7 +78,10 @@ class SourceConfig:
 
 @dataclass(frozen=True)
 class SparkConfig:
-    driver_memory: str = field(default_factory=lambda: _env("SPARK_DRIVER_MEMORY", "2g"))
+    driver_memory: str = field(default_factory=lambda: _env("SPARK_DRIVER_MEMORY", "3g"))
+    cores: int = field(default_factory=lambda: int(_env("SPARK_CORES", "4")))
+    shuffle_partitions: int = field(
+        default_factory=lambda: int(_env("SPARK_SHUFFLE_PARTITIONS", "16")))
 
 
 # Module-level singletons (cheap dataclasses; re-read env if you re-import).
