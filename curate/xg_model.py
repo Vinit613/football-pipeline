@@ -53,6 +53,7 @@ def _load_shots() -> pd.DataFrame:
         FROM structured.shots s
         LEFT JOIN structured.teams t ON t.team_id = s.team_id
         LEFT JOIN structured.players p ON p.player_id = s.player_id
+        ORDER BY s.event_id
         """
     )
 
